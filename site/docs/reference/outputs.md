@@ -4,6 +4,7 @@
 |--------|-------------|
 | `tekton-findings` | Number of tekton-guard findings |
 | `helm-findings` | Number of helm-guard findings |
+| `chainsaw-findings` | Number of kube-chainsaw findings |
 | `total-findings` | Total findings across all tools |
 
 ## Using outputs

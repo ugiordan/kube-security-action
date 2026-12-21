@@ -21,6 +21,18 @@ inputs:
     description: 'Config file for helm-guard'
     required: false
     default: ''
+  chainsaw-paths:
+    description: 'Space-separated directories to scan with kube-chainsaw (default: . when kube-chainsaw is enabled)'
+    required: false
+    default: ''
+  chainsaw-version:
+    description: 'kube-chainsaw version to install (e.g. v1.1.2 or latest)'
+    required: false
+    default: 'latest'
+  chainsaw-suppressions:
+    description: 'Path to kube-chainsaw suppressions YAML file'
+    required: false
+    default: ''
   upload-sarif:
     description: 'Upload SARIF to GitHub Code Scanning'
     required: false
@@ -37,6 +49,9 @@ outputs:
   helm-findings:
     description: 'Number of helm-guard findings'
     value: ${{ steps.scan.outputs.helm-findings }}
+  chainsaw-findings:
+    description: 'Number of kube-chainsaw findings'
+    value: ${{ steps.scan.outputs.chainsaw-findings }}
   total-findings:
     description: 'Total findings across all tools'
     value: ${{ steps.scan.outputs.total-findings }}
@@ -56,6 +71,95 @@ runs:
           git+https://github.com/ugiordan/tekton-guard.git@8b2b2573394249f08aa63c5a903cc22cb9e37ceb \
           git+https://github.com/ugiordan/helm-guard.git@232087b252a8a8d24ca649b2a86487110088abab
 
+    - name: Install kube-chainsaw
+      shell: bash
+      env:
+        TOOLS: ${{ inputs.tools }}
+        CHAINSAW_PATHS: ${{ inputs.chainsaw-paths }}
+        CHAINSAW_VERSION: ${{ inputs.chainsaw-version }}
+      run: |
+        set -euo pipefail
+
+        RUN_CHAINSAW=false
+        if [ "$TOOLS" = "auto" ]; then
+          [ -n "$CHAINSAW_PATHS" ] && RUN_CHAINSAW=true
+        elif [ "$TOOLS" = "all" ] || [ "$TOOLS" = "kube-chainsaw" ]; then
+          RUN_CHAINSAW=true
+        fi
+
+        if [ "$RUN_CHAINSAW" != "true" ]; then
+          echo "kube-chainsaw not requested (tools=$TOOLS, chainsaw-paths=$CHAINSAW_PATHS), skipping install"
+          exit 0
+        fi
+
+        OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+        ARCH=$(uname -m)
+        case "$ARCH" in
+          x86_64|amd64) ARCH=amd64 ;;
+          aarch64|arm64) ARCH=arm64 ;;
+          *) echo "::error::Unsupported architecture: $ARCH"; exit 1 ;;
+        esac
+        case "$OS" in
+          linux|darwin) ;;
+          *) echo "::error::Unsupported OS: $OS"; exit 1 ;;
+        esac
+
+        TMPDIR="$(mktemp -d)"
+        trap 'rm -rf "${TMPDIR}"' EXIT
+
+        if [ "${CHAINSAW_VERSION}" = "latest" ]; then
+          RELEASE_INFO=$(curl -sL https://api.github.com/repos/ugiordan/kube-chainsaw/releases/latest)
+          DOWNLOAD_URL=$(echo "${RELEASE_INFO}" | grep "browser_download_url.*${OS}_${ARCH}\\.tar\\.gz\"" | head -1 | cut -d '"' -f 4)
+          CHECKSUM_URL=$(echo "${RELEASE_INFO}" | grep "browser_download_url.*checksums\\.txt\"" | head -1 | cut -d '"' -f 4)
+          if [ -z "$DOWNLOAD_URL" ] || [ -z "$CHECKSUM_URL" ]; then
+            echo "::error::Failed to resolve kube-chainsaw download URLs for ${OS}_${ARCH} (latest)"
+            exit 1
+          fi
+        else
+          DOWNLOAD_URL="https://github.com/ugiordan/kube-chainsaw/releases/download/${CHAINSAW_VERSION}/kube-chainsaw_${CHAINSAW_VERSION#v}_${OS}_${ARCH}.tar.gz"
+          CHECKSUM_URL="https://github.com/ugiordan/kube-chainsaw/releases/download/${CHAINSAW_VERSION}/checksums.txt"
+        fi
+
+        ARCHIVE="${TMPDIR}/kube-chainsaw.tar.gz"
+        echo "Downloading kube-chainsaw ${CHAINSAW_VERSION} for ${OS}_${ARCH}..."
+        curl -sfL "${DOWNLOAD_URL}" -o "${ARCHIVE}" || { echo "::error::Failed to download kube-chainsaw archive from ${DOWNLOAD_URL}"; exit 1; }
+        curl -sfL "${CHECKSUM_URL}" -o "${TMPDIR}/checksums.txt" || { echo "::error::Failed to download checksums file from ${CHECKSUM_URL}"; exit 1; }
+
+        EXPECTED_HASH=$(grep "${OS}_${ARCH}.tar.gz" "${TMPDIR}/checksums.txt" | awk '{print $1}')
+        if [ -z "${EXPECTED_HASH}" ]; then
+          echo "::error::Could not find checksum for ${OS}_${ARCH}.tar.gz in checksums.txt"
+          exit 1
+        fi
+        ACTUAL_HASH=$(sha256sum "${ARCHIVE}" | awk '{print $1}')
+        if [ "${EXPECTED_HASH}" != "${ACTUAL_HASH}" ]; then
+          echo "::error::Checksum verification failed for kube-chainsaw. Expected: ${EXPECTED_HASH}, Got: ${ACTUAL_HASH}"
+          exit 1
+        fi
+
+        tar xzf "${ARCHIVE}" -C "${TMPDIR}"
+        # archive contains single binary kube-chainsaw
+        if [ -f "${TMPDIR}/kube-chainsaw" ]; then
+          BINARY="${TMPDIR}/kube-chainsaw"
+        else
+          # fallback: find binary
+          BINARY=$(find "${TMPDIR}" -maxdepth 2 -type f -name "kube-chainsaw" | head -1)
+        fi
+        if [ -z "$BINARY" ] || [ ! -f "$BINARY" ]; then
+          echo "::error::kube-chainsaw binary not found in archive"
+          exit 1
+        fi
+
+        # Install to /usr/local/bin if writable, else to $HOME/.local/bin
+        INSTALL_DIR="/usr/local/bin"
+        if [ ! -w "$INSTALL_DIR" ]; then
+          INSTALL_DIR="$HOME/.local/bin"
+          mkdir -p "$INSTALL_DIR"
+        fi
+        cp "$BINARY" "$INSTALL_DIR/kube-chainsaw"
+        chmod +x "$INSTALL_DIR/kube-chainsaw"
+        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+        echo "Installed kube-chainsaw to $INSTALL_DIR/kube-chainsaw ($("$INSTALL_DIR/kube-chainsaw" --version 2>&1 || echo "installed"))"
+
     - name: Detect and scan
       id: scan
       shell: bash
@@ -64,6 +168,9 @@ runs:
         FORMAT: ${{ inputs.format }}
         CONFIG_TEKTON: ${{ inputs.config-tekton }}
         CONFIG_HELM: ${{ inputs.config-helm }}
+        CHAINSAW_PATHS: ${{ inputs.chainsaw-paths }}
+        CHAINSAW_VERSION: ${{ inputs.chainsaw-version }}
+        CHAINSAW_SUPPRESSIONS: ${{ inputs.chainsaw-suppressions }}
         TOOLS: ${{ inputs.tools }}
       run: |
         # Validate inputs
@@ -71,21 +178,55 @@ runs:
         case "$FORMAT" in json|sarif|text) ;; *) echo "::error::Invalid format: $FORMAT"; exit 1;; esac
         case "$TOOLS" in auto|tekton-guard|helm-guard|kube-chainsaw|all) ;; *) echo "::error::Invalid tools: $TOOLS"; exit 1;; esac
 
+        # Map global fail-on to kube-chainsaw fail-on
+        case "$FAIL_ON" in
+          CRITICAL) CHAINSAW_FAIL_ON=CRITICAL ;;
+          HIGH) CHAINSAW_FAIL_ON=HIGH ;;
+          MEDIUM) CHAINSAW_FAIL_ON=WARNING ;;
+          LOW|INFO) CHAINSAW_FAIL_ON=INFO ;;
+        esac
+        case "$CHAINSAW_FAIL_ON" in CRITICAL|HIGH|WARNING|INFO) ;; *) echo "::error::Invalid mapped chainsaw fail-on: $CHAINSAW_FAIL_ON"; exit 1;; esac
+
+        # Map global format to kube-chainsaw format
+        case "$FORMAT" in
+          json) CHAINSAW_FORMAT=json ;;
+          sarif) CHAINSAW_FORMAT=sarif ;;
+          text) CHAINSAW_FORMAT=console ;;
+        esac
+
+        if [ -n "$CHAINSAW_SUPPRESSIONS" ] && [ ! -f "$CHAINSAW_SUPPRESSIONS" ]; then
+          echo "::error::Suppression file does not exist: $CHAINSAW_SUPPRESSIONS"
+          exit 1
+        fi
+
         TOTAL=0
         TEKTON_COUNT=0
         HELM_COUNT=0
+        CHAINSAW_COUNT=0
         EXIT_CODE=0
 
         # Auto-detect or use specified tools
         RUN_TEKTON=false
         RUN_HELM=false
+        RUN_CHAINSAW=false
 
         if [ "$TOOLS" = "auto" ] || [ "$TOOLS" = "all" ]; then
           [ -d ".tekton" ] && RUN_TEKTON=true
           ([ -f "Chart.yaml" ] || [ -d "charts" ]) && RUN_HELM=true
+          if [ -n "$CHAINSAW_PATHS" ]; then
+            RUN_CHAINSAW=true
+          elif [ "$TOOLS" = "all" ]; then
+            RUN_CHAINSAW=true
+          fi
         fi
         [ "$TOOLS" = "tekton-guard" ] && RUN_TEKTON=true
         [ "$TOOLS" = "helm-guard" ] && RUN_HELM=true
+        [ "$TOOLS" = "kube-chainsaw" ] && RUN_CHAINSAW=true
+
+        # Default chainsaw paths when enabled without explicit value
+        if [ "$RUN_CHAINSAW" = "true" ] && [ -z "$CHAINSAW_PATHS" ]; then
+          CHAINSAW_PATHS="."
+        fi
 
         # Run tekton-guard
         if [ "$RUN_TEKTON" = "true" ]; then
@@ -156,15 +297,71 @@ runs:
           echo "::endgroup::"
         fi
 
-        TOTAL=$((TEKTON_COUNT + HELM_COUNT))
+        # Run kube-chainsaw
+        if [ "$RUN_CHAINSAW" = "true" ]; then
+          echo "::group::kube-chainsaw"
+          if ! command -v kube-chainsaw >/dev/null 2>&1; then
+            echo "::error::kube-chainsaw binary not found. Install may have been skipped."
+            exit 1
+          fi
+
+          # Split paths into array
+          read -ra CHAINSAW_PATH_ARGS <<< "$CHAINSAW_PATHS"
+          if [ ${#CHAINSAW_PATH_ARGS[@]} -eq 0 ]; then
+            CHAINSAW_PATH_ARGS=(.)
+          fi
+
+          CHAINSAW_ARGS=()
+          CHAINSAW_ARGS+=(--fail-on "$CHAINSAW_FAIL_ON")
+          CHAINSAW_ARGS+=(--format "$CHAINSAW_FORMAT")
+          [ -n "$CHAINSAW_SUPPRESSIONS" ] && CHAINSAW_ARGS+=(--suppressions "$CHAINSAW_SUPPRESSIONS")
+
+          # Determine output file based on requested format
+          if [ "$FORMAT" = "sarif" ]; then
+            CHAINSAW_OUTPUT="kube-chainsaw-results.sarif"
+            CHAINSAW_ARGS+=(--output "$CHAINSAW_OUTPUT")
+          else
+            CHAINSAW_OUTPUT="kube-chainsaw-results.json"
+            CHAINSAW_ARGS+=(--output "$CHAINSAW_OUTPUT")
+            # Ensure file is written as json even when stdout format is console
+            if [ "$FORMAT" = "text" ]; then
+              CHAINSAW_ARGS+=(--output-format json)
+            fi
+          fi
+          CHAINSAW_ARGS+=(--)
+          CHAINSAW_ARGS+=("${CHAINSAW_PATH_ARGS[@]}")
+
+          echo "Running: kube-chainsaw ${CHAINSAW_ARGS[*]}"
+
+          set +e
+          kube-chainsaw "${CHAINSAW_ARGS[@]}" 2>&1
+          rc=$?
+          # kube-chainsaw exit 1 means findings at or above threshold, not an error if file exists
+          if [ $rc -ne 0 ] && [ $rc -ne 1 ]; then
+            [ ! -f "$CHAINSAW_OUTPUT" ] && echo "::warning::kube-chainsaw exited with code $rc and produced no output"
+          fi
+          set -e
+
+          if [ -f "kube-chainsaw-results.json" ]; then
+            CHAINSAW_COUNT=$(python3 -c "import json; d=json.load(open('kube-chainsaw-results.json')); print(len(d.get('findings',[])))" 2>/dev/null || echo 0)
+          elif [ -f "kube-chainsaw-results.sarif" ]; then
+            CHAINSAW_COUNT=$(python3 -c "import json; d=json.load(open('kube-chainsaw-results.sarif')); print(len(d.get('runs',[{}])[0].get('results',[])))" 2>/dev/null || echo 0)
+          fi
+          echo "kube-chainsaw: $CHAINSAW_COUNT findings"
+          echo "::endgroup::"
+        fi
+
+        TOTAL=$((TEKTON_COUNT + HELM_COUNT + CHAINSAW_COUNT))
         echo "tekton-findings=$TEKTON_COUNT" >> "$GITHUB_OUTPUT"
         echo "helm-findings=$HELM_COUNT" >> "$GITHUB_OUTPUT"
+        echo "chainsaw-findings=$CHAINSAW_COUNT" >> "$GITHUB_OUTPUT"
         echo "total-findings=$TOTAL" >> "$GITHUB_OUTPUT"
 
         echo ""
         echo "=== Security Scan Summary ==="
         echo "tekton-guard: $TEKTON_COUNT"
         echo "helm-guard: $HELM_COUNT"
+        echo "kube-chainsaw: $CHAINSAW_COUNT"
         echo "Total: $TOTAL"
 
     - name: Upload SARIF

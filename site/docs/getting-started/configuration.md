@@ -24,4 +24,16 @@ See the individual tool docs for config file format:
           tools: tekton-guard  # Only run tekton-guard
 ```
 
-Options: `auto` (default), `tekton-guard`, `helm-guard`, `all`
+Options: `auto` (default), `tekton-guard`, `helm-guard`, `kube-chainsaw`, `all`
+
+Kube-chainsaw runs when `chainsaw-paths` is set (in `auto` mode) or when `tools` is `kube-chainsaw` or `all`:
+
+```yaml
+      - uses: ugiordan/kube-security-action@v1
+        with:
+          chainsaw-paths: manifests/
+          chainsaw-version: v1.1.2
+          chainsaw-suppressions: suppressions.yaml
+```
+
+`fail-on` is translated for kube-chainsaw (`MEDIUM` -> `WARNING`, `LOW` -> `INFO`) and `format=text` is translated to `console`.

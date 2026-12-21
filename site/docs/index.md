@@ -16,18 +16,19 @@ graph LR
     subgraph "Your Repo"
         A[".tekton/"]
         B["Chart.yaml"]
-        C["charts/"]
+        C["manifests/"]
     end
 
     subgraph "kube-security-action"
         D{Auto-Detect}
-        E["tekton-guard<br/>50 checks"]
-        F["helm-guard<br/>40 checks"]
+        E["tekton-guard<br/>60 checks"]
+        F["helm-guard<br/>51 checks"]
+        G["kube-chainsaw<br/>31 checks"]
     end
 
     subgraph "Output"
-        G["SARIF → GitHub Code Scanning"]
-        H["JSON → Dashboard"]
+        H["SARIF → GitHub Code Scanning"]
+        I["JSON → Dashboard"]
     end
 
     A --> D
@@ -35,10 +36,13 @@ graph LR
     C --> D
     D -->|".tekton/ found"| E
     D -->|"Chart.yaml found"| F
-    E --> G
-    F --> G
+    D -->|"chainsaw-paths set"| G
     E --> H
     F --> H
+    G --> H
+    E --> I
+    F --> I
+    G --> I
 ```
 
 ---
@@ -71,7 +75,7 @@ That's it. The action detects `.tekton/` and `Chart.yaml` automatically.
 
     ---
 
-    50 checks for PipelineRun, Pipeline, Task, TriggerTemplate, EventListener. Catches mutable refs, injection, privilege escalation, and pipeline logic manipulation.
+    60 checks for PipelineRun, Pipeline, Task, TriggerTemplate, EventListener. Catches mutable refs, injection, privilege escalation, and pipeline logic manipulation.
 
     [:octicons-arrow-right-24: tekton-guard](tools/tekton-guard.md)
 
@@ -79,9 +83,17 @@ That's it. The action detects `.tekton/` and `Chart.yaml` automatically.
 
     ---
 
-    40 checks for Chart.yaml, values.yaml, and templates. Catches dependency pinning, tpl injection, OLM security, and CVE-based risks.
+    51 checks for Chart.yaml, values.yaml, and templates. Catches dependency pinning, tpl injection, OLM security, and CVE-based risks.
 
     [:octicons-arrow-right-24: helm-guard](tools/helm-guard.md)
+
+-   :material-shield-lock:{ .lg .middle } **Kubernetes RBAC & Workloads**
+
+    ---
+
+    31 checks for RBAC, workloads, NetworkPolicy, OpenShift SCC, and exposure. Catches privilege chains, host access, and dangerous capabilities.
+
+    [:octicons-arrow-right-24: kube-chainsaw](tools/kube-chainsaw.md)
 
 </div>
 
@@ -97,11 +109,11 @@ That's it. The action detects `.tekton/` and `Chart.yaml` automatically.
 
     Detects `.tekton/` directories and `Chart.yaml` files. Runs only the relevant tools. No configuration needed.
 
--   :material-shield-check:{ .lg .middle } **90 Combined Checks**
+-   :material-shield-check:{ .lg .middle } **142 Combined Checks**
 
     ---
 
-    50 tekton-guard checks + 40 helm-guard checks. All grounded in real CVEs and documented attack techniques.
+    60 tekton-guard checks + 51 helm-guard checks + 31 kube-chainsaw checks. All grounded in real CVEs and documented attack techniques.
 
 -   :material-file-document:{ .lg .middle } **SARIF Upload**
 
